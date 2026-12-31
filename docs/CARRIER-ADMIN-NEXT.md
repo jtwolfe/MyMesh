@@ -10,7 +10,7 @@
 | **Author** | design skill |
 | **Date** | 2026-08-13 |
 | **Status** | Draft (rev 4 — SessionDecision enroll fields + introduce last-mile only) |
-| **Repos** | `/home/jim/Workspace/carrier` @ `feature/car-mesh-improv` (`de7ab3d`), `/home/jim/Workspace/MyMesh` @ `feature/car-mesh-improv` (`d78da72`) |
+| **Repos** | `~/Workspace/carrier` @ `feature/car-mesh-improv` (`de7ab3d`), `~/Workspace/MyMesh` @ `feature/car-mesh-improv` (`d78da72`) |
 | **Scope** | Next improvement wave **after** S0–S9 / Waves A–E (already landed). Dual-repo, tip-based on the existing integration branch. |
 | **Durable copies (land in F0)** | Carrier `docs/design/CARRIER-ADMIN-NEXT.md`; MyMesh twin `docs/CARRIER-ADMIN-NEXT.md`. **Do not overwrite** `docs/design/MYMESH-CARRIER-NEXT.md` / `docs/CARRIER-NEXT.md`. |
 | **Normative priors** | Carrier: `docs/OWNERSHIP.md`, `docs/GUEST.md`, `docs/FACETS.md`, `docs/protocol/PAIR-V2.md`, `docs/protocol/MESH-API.md`, `docs/TRUST-MODEL.md`. MyMesh: `docs/MASTER-KEY.md`, `docs/PAIR-V2.md`, `docs/JOIN.md`, `docs/GRANTS.md`, `docs/GUEST.md`. |
