@@ -1,6 +1,7 @@
 //! Background agent: join, sessions, mesh gossip, pending kicks, periodic sync.
 use mymesh_core::{
-    ArmState, Capability, Config, DeviceStore, MeshState, PendingKick, PendingKickStore, Result,
+    allows, AdminNonceStore, ArmState, Capability, Config, DeviceStore, EnrollmentStore,
+    GrantStore, MembershipStore, MeshState, Paths, PendingKick, PendingKickStore, Result,
 };
 use mymesh_crypto::Identity;
 use mymesh_files::{apply_host_message, FileTransferEngine, PathSandbox};
@@ -14,10 +15,11 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
-use crate::join::handle_join_as_host;
+use crate::join::handle_join_as_host_with_grants;
 use crate::mesh_sync::{
-    apply_kick_notice_local, apply_kick_target, apply_membership, build_announce, build_snapshot,
-    sign_leave_ack, verify_kick, verify_leave_ack, verify_membership,
+    apply_grant_revoke, apply_kick_notice_local, apply_kick_target, apply_membership_gossip,
+    build_announce, build_snapshot, sign_leave_ack, verify_grant_announce, verify_grant_revoke,
+    verify_kick, verify_leave_ack, verify_membership,
 };
 use crate::session::Session;
 use crate::tcp_tunnel;
@@ -30,17 +32,21 @@ pub struct Agent {
     secret: [u8; 32],
     label: String,
     devices_path: PathBuf,
+    grants_path: PathBuf,
+    enrollments_path: PathBuf,
     arm_path: PathBuf,
     join_dir: PathBuf,
     mesh_path: PathBuf,
     kick_notice_path: PathBuf,
     pending_kicks_path: PathBuf,
     mesh_dirty_path: PathBuf,
+    pair_sessions_dir: PathBuf,
     config: Config,
     files: std::sync::Arc<FileTransferEngine>,
 }
 
 impl Agent {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         identity: &Identity,
         label: String,
@@ -53,17 +59,94 @@ impl Agent {
         mesh_dirty_path: PathBuf,
         config: Config,
     ) -> Result<Self> {
-        let sandbox = PathSandbox::new(config.effective_sandbox_root())?;
-        Ok(Self {
-            secret: identity.to_secret_bytes(),
+        // Derive pair-sessions / grants from join_dir parent (data_dir/join → data_dir/…).
+        let data_dir = join_dir
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from("."));
+        let pair_sessions_dir = data_dir.join("pair-sessions");
+        let grants_path = data_dir.join("grants.json");
+        Self::new_with_pair_dir(
+            identity,
             label,
             devices_path,
+            grants_path,
             arm_path,
             join_dir,
             mesh_path,
             kick_notice_path,
             pending_kicks_path,
             mesh_dirty_path,
+            pair_sessions_dir,
+            config,
+        )
+    }
+
+    /// Construct agent with explicit Paths (preferred).
+    pub fn from_paths(identity: &Identity, paths: &Paths, config: Config) -> Result<Self> {
+        Self::new_with_pair_dir(
+            identity,
+            config.device_label.clone(),
+            paths.devices_file(),
+            paths.grants_file(),
+            paths.arm_file(),
+            paths.join_dir(),
+            paths.mesh_file(),
+            paths.kick_notice_file(),
+            paths.pending_kicks_file(),
+            paths.mesh_dirty_file(),
+            paths.pair_sessions_dir(),
+            config,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_pair_dir(
+        identity: &Identity,
+        label: String,
+        devices_path: PathBuf,
+        grants_path: PathBuf,
+        arm_path: PathBuf,
+        join_dir: PathBuf,
+        mesh_path: PathBuf,
+        kick_notice_path: PathBuf,
+        pending_kicks_path: PathBuf,
+        mesh_dirty_path: PathBuf,
+        pair_sessions_dir: PathBuf,
+        config: Config,
+    ) -> Result<Self> {
+        let sandbox = PathSandbox::new(config.effective_sandbox_root())?;
+        // Load empty enrollments.json if missing. Pair/decide write is F4.
+        let data_dir = grants_path
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from("."));
+        let enrollments_path = data_dir.join("enrollments.json");
+        let _ = EnrollmentStore::open_or_create(&enrollments_path)?;
+        // Serve owns admin-nonces.json (F4p). Replay consume is F4 AdminEnvelope.
+        let _ = AdminNonceStore::open_or_create(data_dir.join("admin-nonces.json"))?;
+        // F8: one primary catalog row from mesh.json when the file is missing.
+        if mesh_path.exists() {
+            if let Ok(mesh) = MeshState::load(&mesh_path) {
+                let _ = MembershipStore::open_or_migrate(
+                    data_dir.join("mesh-memberships.json"),
+                    &mesh.mesh_id,
+                );
+            }
+        }
+        Ok(Self {
+            secret: identity.to_secret_bytes(),
+            label,
+            devices_path,
+            grants_path,
+            enrollments_path,
+            arm_path,
+            join_dir,
+            mesh_path,
+            kick_notice_path,
+            pending_kicks_path,
+            mesh_dirty_path,
+            pair_sessions_dir,
             config,
             files: std::sync::Arc::new(FileTransferEngine::new(sandbox)),
         })
@@ -77,8 +160,16 @@ impl Agent {
         DeviceStore::open(&self.devices_path)
     }
 
+    fn grants(&self) -> Result<GrantStore> {
+        GrantStore::open(&self.grants_path)
+    }
+
     fn pending(&self) -> Result<PendingKickStore> {
         PendingKickStore::open(&self.pending_kicks_path)
+    }
+
+    fn enrollments(&self) -> Result<EnrollmentStore> {
+        EnrollmentStore::open(&self.enrollments_path)
     }
 
     pub async fn run<T: Transport + ?Sized>(&self, transport: &T) -> Result<()> {
@@ -149,19 +240,23 @@ impl Agent {
 
     async fn handle_join(&self, conn: Box<dyn mymesh_net::PeerConnection>) -> Result<()> {
         let identity = self.identity();
-        handle_join_as_host(
+        let outcome = handle_join_as_host_with_grants(
             conn,
             &identity,
             &self.label,
             &self.devices_path,
+            &self.grants_path,
             &self.arm_path,
             &self.join_dir,
             &self.mesh_path,
             self.config.limits.arm_timeout_secs,
+            Some(&self.pair_sessions_dir),
         )
         .await?;
-        // roster changed
-        let _ = crate::mesh_sync::bump_mesh_dirty(&self.mesh_path, &self.mesh_dirty_path);
+        // Only full members change mesh-wide roster (guest joins stay local).
+        if matches!(outcome, crate::join::JoinHostOutcome::MemberAccepted) {
+            let _ = crate::mesh_sync::bump_mesh_dirty(&self.mesh_path, &self.mesh_dirty_path);
+        }
         Ok(())
     }
 
@@ -207,6 +302,7 @@ impl Agent {
     async fn handle_session(&self, conn: Box<dyn mymesh_net::PeerConnection>) -> Result<()> {
         let identity = self.identity();
         let store = self.store()?;
+        let grants = self.grants()?;
         let mut offered = Vec::new();
         if self.config.daemon.enable_terminal {
             offered.push(Capability::Terminal);
@@ -220,8 +316,15 @@ impl Agent {
         // Always offer TCP tunnels when agent is up (magic / proxy-ssh / expose).
         offered.push(Capability::Tcp);
 
-        let session =
-            Session::handshake_acceptor(conn, &identity, &self.label, &store, offered).await?;
+        let session = Session::handshake_acceptor_with_grants(
+            conn,
+            &identity,
+            &self.label,
+            &store,
+            Some(&grants),
+            offered,
+        )
+        .await?;
         let peer = session.peer_id();
         info!(peer = %peer.short(), "session established");
 
@@ -230,55 +333,61 @@ impl Agent {
         let mut active_put: Option<String> = None;
         let conn = session.into_conn();
 
-        // gossip roster + any pending kicks to this peer
-        if let Ok(mesh) = MeshState::load(&self.mesh_path) {
-            if let Ok(store) = self.store() {
-                let snap = build_snapshot(&identity, &self.label, &store, &mesh, 0);
-                let _ = conn
-                    .send_frame(Frame {
-                        channel: ChannelId::control(),
-                        payload: encode_msg(&snap)?,
-                    })
-                    .await;
+        // Mesh-wide roster / kick gossip is for full members only (GUEST.md).
+        // Guests are Trusted bilaterally but must never receive MembershipSnapshot.
+        let peer_gets_gossip = crate::mesh_sync::peer_receives_mesh_gossip(&store, &peer);
+        if peer_gets_gossip {
+            if let Ok(mesh) = MeshState::load(&self.mesh_path) {
+                if let Ok(store) = self.store() {
+                    let snap = build_snapshot(&identity, &self.label, &store, &mesh, 0);
+                    let _ = conn
+                        .send_frame(Frame {
+                            channel: ChannelId::control(),
+                            payload: encode_msg(&snap)?,
+                        })
+                        .await;
+                }
             }
         }
-        if let Ok(pk) = self.pending() {
-            for kick in pk.list() {
-                let ann = ControlMessage::KickAnnounce {
-                    mesh_id: kick.mesh_id.clone(),
-                    target_id: kick.target_id,
-                    target_label: kick.target_label.clone(),
-                    by_id: kick.by_id,
-                    by_label: kick.by_label.clone(),
-                    message: kick.message.clone(),
-                    ts: kick.ts,
-                    force: kick.force,
-                    expected: kick.expected.clone(),
-                    signature: kick.signature,
-                };
-                let _ = conn
-                    .send_frame(Frame {
-                        channel: ChannelId::control(),
-                        payload: encode_msg(&ann)?,
-                    })
-                    .await;
-                // if this peer IS the target, send notice
-                if kick.target_id == peer && !kick.delivered_to_target {
-                    let notice = ControlMessage::KickNotice {
+        if peer_gets_gossip {
+            if let Ok(pk) = self.pending() {
+                for kick in pk.list() {
+                    let ann = ControlMessage::KickAnnounce {
                         mesh_id: kick.mesh_id.clone(),
+                        target_id: kick.target_id,
+                        target_label: kick.target_label.clone(),
                         by_id: kick.by_id,
                         by_label: kick.by_label.clone(),
                         message: kick.message.clone(),
                         ts: kick.ts,
                         force: kick.force,
+                        expected: kick.expected.clone(),
                         signature: kick.signature,
                     };
                     let _ = conn
                         .send_frame(Frame {
                             channel: ChannelId::control(),
-                            payload: encode_msg(&notice)?,
+                            payload: encode_msg(&ann)?,
                         })
                         .await;
+                    // if this peer IS the target, send notice
+                    if kick.target_id == peer && !kick.delivered_to_target {
+                        let notice = ControlMessage::KickNotice {
+                            mesh_id: kick.mesh_id.clone(),
+                            by_id: kick.by_id,
+                            by_label: kick.by_label.clone(),
+                            message: kick.message.clone(),
+                            ts: kick.ts,
+                            force: kick.force,
+                            signature: kick.signature,
+                        };
+                        let _ = conn
+                            .send_frame(Frame {
+                                channel: ChannelId::control(),
+                                payload: encode_msg(&notice)?,
+                            })
+                            .await;
+                    }
                 }
             }
         }
@@ -290,7 +399,9 @@ impl Agent {
                     match frame.channel.kind {
                         ChannelKind::Terminal => {
                             let store = self.store()?;
-                            if !store.allows(&peer, &Capability::Terminal) {
+                            let grants = self.grants()?;
+                            let local = self.identity().device_id();
+                            if !allows(&store, &grants, &local, &peer, &Capability::Terminal) {
                                 continue;
                             }
                             let msg: TerminalMessage = decode_msg(&frame.payload)?;
@@ -309,7 +420,9 @@ impl Agent {
                         }
                         ChannelKind::Files => {
                             let store = self.store()?;
-                            if !store.allows(&peer, &Capability::Files) {
+                            let grants = self.grants()?;
+                            let local = self.identity().device_id();
+                            if !allows(&store, &grants, &local, &peer, &Capability::Files) {
                                 continue;
                             }
                             let msg: FileMessage = decode_msg(&frame.payload)?;
@@ -350,7 +463,7 @@ impl Agent {
                             }
                         }
                         ChannelKind::Control => {
-                            self.handle_control(&conn, &identity, peer, decode_msg(&frame.payload)?).await?;
+                            self.handle_control(conn.as_ref(), &identity, peer, decode_msg(&frame.payload)?).await?;
                         }
                         ChannelKind::Desktop => {
                             warn!("desktop not enabled yet");
@@ -399,7 +512,7 @@ impl Agent {
 
     async fn handle_control(
         &self,
-        conn: &Box<dyn mymesh_net::PeerConnection>,
+        conn: &dyn mymesh_net::PeerConnection,
         identity: &Identity,
         peer: mymesh_core::DeviceId,
         msg: ControlMessage,
@@ -421,8 +534,16 @@ impl Agent {
                 .await?;
             }
             ControlMessage::MembershipRequest { nonce } => {
-                let mesh = MeshState::load(&self.mesh_path)?;
                 let store = self.store()?;
+                // Guests must not pull mesh-wide roster (GUEST.md fail closed).
+                if store
+                    .get(&peer)
+                    .map(|d| d.mesh_role == mymesh_core::MeshRole::Guest)
+                    .unwrap_or(false)
+                {
+                    return Ok(());
+                }
+                let mesh = MeshState::load(&self.mesh_path)?;
                 let snap = build_snapshot(identity, &self.label, &store, &mesh, nonce);
                 conn.send_frame(Frame {
                     channel: ChannelId::control(),
@@ -454,7 +575,7 @@ impl Agent {
                     return Ok(());
                 }
                 let mut store = self.store()?;
-                let n = apply_membership(
+                let n = apply_membership_gossip(
                     &mut store,
                     &self.mesh_path,
                     &from_id,
@@ -636,6 +757,243 @@ impl Agent {
             ControlMessage::KickAck { .. }
             | ControlMessage::MetricsPollEnable { .. }
             | ControlMessage::MetricsPollDisable => {}
+            ControlMessage::GrantRevoke {
+                grant_id,
+                mesh_id,
+                subject_device_id,
+                object_device_id,
+                by_id,
+                ts,
+                signature,
+            } => {
+                // Trusted full members only — guests must not mutate grants (fail closed).
+                let store = self.store()?;
+                if !crate::mesh_sync::peer_may_mutate_grants(&store, &by_id) || by_id != peer {
+                    return Ok(());
+                }
+                let local_mesh = MeshState::load(&self.mesh_path)?;
+                if !mesh_id.is_empty() && mesh_id != local_mesh.mesh_id {
+                    return Ok(());
+                }
+                let now = chrono::Utc::now().timestamp();
+                if (now - ts).abs() > 3600 {
+                    return Ok(());
+                }
+                if verify_grant_revoke(
+                    &mesh_id,
+                    &grant_id,
+                    &subject_device_id,
+                    &object_device_id,
+                    &by_id,
+                    ts,
+                    &signature,
+                )
+                .is_err()
+                {
+                    return Ok(());
+                }
+                // Only apply if we are the object host or already hold the grant.
+                let local = identity.device_id();
+                if object_device_id != local && self.grants()?.get(&grant_id).is_none() {
+                    return Ok(());
+                }
+                let mut grants = self.grants()?;
+                match apply_grant_revoke(&mut grants, &grant_id) {
+                    Ok(g) => {
+                        info!(
+                            grant = %g.grant_id,
+                            subject = %g.subject_device_id.short(),
+                            "applied GrantRevoke"
+                        );
+                    }
+                    Err(e) => {
+                        // Unknown grant id is not an error on replicas that never held it.
+                        warn!(%e, grant = %grant_id, "GrantRevoke apply skipped");
+                    }
+                }
+            }
+            ControlMessage::GrantAnnounce {
+                grant_id,
+                mesh_id,
+                subject_device_id,
+                object_device_id,
+                by_id,
+                ts,
+                signature,
+                ..
+            } => {
+                let store = self.store()?;
+                if !crate::mesh_sync::peer_may_mutate_grants(&store, &by_id) || by_id != peer {
+                    return Ok(());
+                }
+                let local_mesh = MeshState::load(&self.mesh_path)?;
+                if !mesh_id.is_empty() && mesh_id != local_mesh.mesh_id {
+                    return Ok(());
+                }
+                let now = chrono::Utc::now().timestamp();
+                if (now - ts).abs() > 3600 {
+                    return Ok(());
+                }
+                if verify_grant_announce(
+                    &mesh_id,
+                    &grant_id,
+                    &subject_device_id,
+                    &object_device_id,
+                    &by_id,
+                    ts,
+                    &signature,
+                )
+                .is_err()
+                {
+                    return Ok(());
+                }
+                // Announce is informational for S5; object host already has the grant
+                // from local create. Log only (no full guest identity flood).
+                info!(
+                    grant = %grant_id,
+                    subject = %subject_device_id.short(),
+                    object = %object_device_id.short(),
+                    "GrantAnnounce received"
+                );
+            }
+            ControlMessage::OwnerRevoke {
+                person_id,
+                by_person_id,
+                ts,
+                signature,
+            } => {
+                // Owner revoke: verify sender is enrolled owner, verify sig, then remove.
+                let enrollments = self.enrollments()?;
+                let by_owner = match enrollments.get(&by_person_id) {
+                    Some(e) if e.can_drive => e,
+                    _ => {
+                        warn!(by = %by_person_id, "OwnerRevoke from non-owner rejected");
+                        return Ok(());
+                    }
+                };
+                // Verify signature over revoke preimage.
+                let device_id = identity.device_id();
+                let preimage = match mymesh_core::wire::owner_revoke_preimage(
+                    device_id.as_bytes(),
+                    &person_id,
+                    &by_person_id,
+                    ts,
+                ) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        warn!(%e, "OwnerRevoke preimage failed");
+                        return Ok(());
+                    }
+                };
+                let pk_bytes = match hex::decode(by_owner.person_public_key_hex.trim()) {
+                    Ok(b) if b.len() == 32 => {
+                        let mut arr = [0u8; 32];
+                        arr.copy_from_slice(&b);
+                        arr
+                    }
+                    _ => {
+                        warn!("OwnerRevoke invalid owner public key");
+                        return Ok(());
+                    }
+                };
+                if verify_owner_signature(&pk_bytes, &preimage, &signature).is_err() {
+                    warn!("OwnerRevoke signature verification failed");
+                    return Ok(());
+                }
+                // Timestamp skew check (±5 min).
+                let now = chrono::Utc::now().timestamp();
+                if (now - ts).abs() > 300 {
+                    warn!("OwnerRevoke timestamp outside skew window");
+                    return Ok(());
+                }
+                // Apply revoke.
+                let mut enrollments = self.enrollments()?;
+                match enrollments.revoke(&person_id) {
+                    Ok(rec) => {
+                        info!(person = %person_id, by = %by_person_id, "owner revoked, node forgets owner");
+                        // Notify sender of success (optional ack).
+                        let _ = conn
+                            .send_frame(Frame {
+                                channel: ChannelId::control(),
+                                payload: encode_msg(&ControlMessage::Pong { nonce: ts as u64 })?,
+                            })
+                            .await;
+                        let _ = rec; // silence unused
+                    }
+                    Err(e) => {
+                        warn!(%e, person = %person_id, "OwnerRevoke failed");
+                    }
+                }
+            }
+            ControlMessage::OwnerUpdate {
+                person_id,
+                label,
+                by_person_id,
+                ts,
+                signature,
+            } => {
+                // Owner update: verify sender is enrolled owner, verify sig, then update label.
+                let enrollments = self.enrollments()?;
+                let by_owner = match enrollments.get(&by_person_id) {
+                    Some(e) if e.can_drive => e,
+                    _ => {
+                        warn!(by = %by_person_id, "OwnerUpdate from non-owner rejected");
+                        return Ok(());
+                    }
+                };
+                // Verify signature over update preimage.
+                let device_id = identity.device_id();
+                let preimage = match mymesh_core::wire::owner_update_preimage(
+                    device_id.as_bytes(),
+                    &person_id,
+                    label.as_deref(),
+                    &by_person_id,
+                    ts,
+                ) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        warn!(%e, "OwnerUpdate preimage failed");
+                        return Ok(());
+                    }
+                };
+                let pk_bytes = match hex::decode(by_owner.person_public_key_hex.trim()) {
+                    Ok(b) if b.len() == 32 => {
+                        let mut arr = [0u8; 32];
+                        arr.copy_from_slice(&b);
+                        arr
+                    }
+                    _ => {
+                        warn!("OwnerUpdate invalid owner public key");
+                        return Ok(());
+                    }
+                };
+                if verify_owner_signature(&pk_bytes, &preimage, &signature).is_err() {
+                    warn!("OwnerUpdate signature verification failed");
+                    return Ok(());
+                }
+                // Timestamp skew check (±5 min).
+                let now = chrono::Utc::now().timestamp();
+                if (now - ts).abs() > 300 {
+                    warn!("OwnerUpdate timestamp outside skew window");
+                    return Ok(());
+                }
+                // Apply update.
+                let mut enrollments = self.enrollments()?;
+                match enrollments.update_label(&person_id, label.clone()) {
+                    Ok(rec) => {
+                        info!(
+                            person = %person_id,
+                            label = ?label,
+                            by = %by_person_id,
+                            "owner label updated"
+                        );
+                        let _ = rec; // silence unused
+                    }
+                    Err(e) => {
+                        warn!(%e, person = %person_id, "OwnerUpdate failed");
+                    }
+                }
+            }
             _ => {}
         }
         Ok(())
@@ -649,7 +1007,10 @@ impl Agent {
         let peers: Vec<_> = store
             .list()
             .into_iter()
-            .filter(|d| d.trust == mymesh_core::TrustState::Trusted)
+            .filter(|d| {
+                d.trust == mymesh_core::TrustState::Trusted
+                    && d.mesh_role != mymesh_core::MeshRole::Guest
+            })
             .map(|d| d.id)
             .collect();
         let announce = build_announce(&identity, &cfg_label, &store, &mesh);
@@ -671,7 +1032,10 @@ impl Agent {
         let peers: Vec<_> = store
             .list()
             .into_iter()
-            .filter(|d| d.trust == mymesh_core::TrustState::Trusted)
+            .filter(|d| {
+                d.trust == mymesh_core::TrustState::Trusted
+                    && d.mesh_role != mymesh_core::MeshRole::Guest
+            })
             .map(|d| d.id)
             .collect();
         for peer in peers {
@@ -755,7 +1119,7 @@ impl Agent {
                     {
                         if verify_membership(&from_id, &mesh_id, ts, &members, &signature).is_ok() {
                             let mut store = self.store()?;
-                            apply_membership(
+                            apply_membership_gossip(
                                 &mut store,
                                 &self.mesh_path,
                                 &from_id,
@@ -835,6 +1199,7 @@ impl Agent {
 
                     aliases: Vec::new(),
                     groups: Vec::new(),
+                    mesh_role: mymesh_core::MeshRole::Member,
                 })?;
             }
         }
@@ -946,4 +1311,18 @@ fn write_leave_outbox(
         .collect();
     std::fs::write(&path, serde_json::to_string_pretty(&LeaveOutbox { items })?)?;
     Ok(())
+}
+
+/// Verify Ed25519 signature from an enrolled owner (person public key).
+fn verify_owner_signature(
+    person_pk: &[u8; 32],
+    preimage: &[u8],
+    signature: &[u8; 64],
+) -> Result<()> {
+    use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+    let vk = VerifyingKey::from_bytes(person_pk)
+        .map_err(|_| mymesh_core::Error::PermissionDenied("invalid person public key".into()))?;
+    let sig = Signature::from_bytes(signature);
+    vk.verify(preimage, &sig)
+        .map_err(|_| mymesh_core::Error::PermissionDenied("owner signature invalid".into()))
 }

@@ -482,7 +482,7 @@ pub fn completion_covers_surface(script: &str) -> Result<()> {
         "ssh-config",
         "proxy-ssh",
         "expose",
-        "carrier",
+        "enroll",
         "magic",
         "firewall",
         "explain",

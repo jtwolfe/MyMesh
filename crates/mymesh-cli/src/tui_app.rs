@@ -13,7 +13,10 @@ use mymesh_core::{
     ArmState, Config, DeviceStore, JoinStore, MeshState, Paths, PeerMetrics, PendingKickStore,
     TrustState,
 };
-use mymesh_crypto::{device_id_to_words, device_join_uri, Identity};
+use mymesh_crypto::{
+    clear_tui_attached, device_id_to_words, device_join_uri, mark_tui_attached, take_recovery_once,
+    CreateWindowFile, Identity, MeshMasterFile,
+};
 use mymesh_protocol::FileEntry;
 use qrcode::QrCode;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
@@ -190,8 +193,9 @@ struct KickWizard {
     target_label: String,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum PromptKind {
+    #[default]
     None,
     LinkJoin,
     ArmSecs,
@@ -202,12 +206,8 @@ enum PromptKind {
     #[allow(dead_code)]
     DenyRequest,
     ExposePort,
-}
-
-impl Default for PromptKind {
-    fn default() -> Self {
-        Self::None
-    }
+    AllowCreatePassword,
+    RecoveryShow,
 }
 
 #[derive(Clone, Default)]
@@ -216,6 +216,8 @@ struct Prompt {
     title: String,
     hint: String,
     buf: String,
+    /// Multi-line body for RecoveryShow (never logged).
+    detail: String,
 }
 
 struct App {
@@ -232,8 +234,6 @@ struct App {
     poll: PeerPoll,
     kick: KickWizard,
     prompt: Prompt,
-    /// Active carrier page URL (if started from TUI)
-    carrier_url: Option<String>,
     /// Scrollable detail text for Status tab extras
     detail: String,
     /// Pending join list selection index on Home
@@ -244,6 +244,8 @@ struct App {
     pending_size: Option<(u16, u16)>,
     /// When pending_size last changed — used to debounce Hyprland fullscreen storms.
     pending_since: Option<Instant>,
+    /// Esc on recovery modal: keep file, do not re-open this session.
+    recovery_snooze: bool,
 }
 
 pub async fn run_tui(paths: Paths) -> Result<()> {
@@ -305,17 +307,19 @@ pub async fn run_tui(paths: Paths) -> Result<()> {
         },
         kick: KickWizard::default(),
         prompt: Prompt::default(),
-        carrier_url: None,
         detail: String::new(),
         req_sel: 0,
         term_size: (0, 0),
         pending_size: None,
         pending_since: None,
+        recovery_snooze: false,
     };
+    let _ = mark_tui_attached(app.paths.tui_attached_file());
 
     let res = run_loop(&mut terminal, &mut app).await;
 
     term_pane::disconnect(&mut app.term);
+    let _ = clear_tui_attached(app.paths.tui_attached_file());
 
     disable_raw_mode()?;
     execute!(
@@ -544,12 +548,6 @@ async fn run_loop(
     loop {
         // drain terminal VT output (non-blocking)
         term_pane::drain_output(&mut app.term);
-        if app.carrier_url.is_some() {
-            if let Ok(Some(msg)) = crate::magic_cmd::poll_carrier_join(&app.paths).await {
-                app.status = msg;
-                // keep page up for more joins
-            }
-        }
         if app.tab == Tab::Term {
             term_pane::refresh_peers(&app.paths, &mut app.term);
             term_pane::maybe_resize(&mut app.term);
@@ -596,6 +594,7 @@ async fn run_loop(
             note_pending_size(app, w, h);
         }
         try_apply_settled_resize(terminal, app)?;
+        maybe_open_recovery_modal(app);
 
         terminal.draw(|f| ui(f, app))?;
         if app.should_quit {
@@ -653,16 +652,24 @@ async fn handle_key(app: &mut App, code: KeyCode, mods: KeyModifiers) {
     if app.prompt.kind != PromptKind::None {
         match code {
             KeyCode::Esc => {
+                if app.prompt.kind == PromptKind::RecoveryShow {
+                    app.recovery_snooze = true;
+                    app.status = "recovery file kept — run mymesh mesh recovery-show-once".into();
+                } else {
+                    app.status = "cancelled".into();
+                }
                 app.prompt = Prompt::default();
-                app.status = "cancelled".into();
             }
-            KeyCode::Backspace => {
+            KeyCode::Backspace if app.prompt.kind != PromptKind::RecoveryShow => {
                 app.prompt.buf.pop();
             }
             KeyCode::Enter => {
                 submit_prompt(app).await;
             }
-            KeyCode::Char(c) if !mods.contains(KeyModifiers::CONTROL) => {
+            KeyCode::Char(c)
+                if !mods.contains(KeyModifiers::CONTROL)
+                    && app.prompt.kind != PromptKind::RecoveryShow =>
+            {
                 app.prompt.buf.push(c);
             }
             _ => {}
@@ -799,7 +806,7 @@ async fn handle_key(app: &mut App, code: KeyCode, mods: KeyModifiers) {
                 "Link by device id",
                 "paste hex id or 24 words, then Enter",
             ),
-            KeyCode::Char('C') => start_carrier(app).await,
+            KeyCode::Char('M') => start_allow_create(app),
             KeyCode::Char('h') => {
                 app.detail =
                     crate::magic_cmd::hosts_text(&app.paths).unwrap_or_else(|e| e.to_string());
@@ -1072,14 +1079,8 @@ async fn handle_key(app: &mut App, code: KeyCode, mods: KeyModifiers) {
                 app.status = "firewall summary in detail pane".into();
             }
             KeyCode::Char('F') => {
-                app.status = "firewall open (pkexec/sudo)…".into();
-                match crate::firewall::tui_try_open_carrier() {
-                    Ok(m) => app.status = m,
-                    Err(e) => {
-                        app.detail = format!("{e}");
-                        app.status = "firewall needs elevation — see detail / status".into();
-                    }
-                }
+                app.detail = crate::firewall::tui_summary();
+                app.status = "firewall status shown".into();
             }
             KeyCode::Char('S') => match crate::magic_cmd::ssh_config_text(&app.paths, None) {
                 Ok(txt) => {
@@ -1177,7 +1178,7 @@ async fn click_button(app: &mut App, id: &str) {
             "Link by device id",
             "hex or 24 words",
         ),
-        "carrier" => start_carrier(app).await,
+        "allow_create" => start_allow_create(app),
         "copy_id" => copy_id(app),
         "words" => show_words(app),
         "ping" => ping_sel(app).await,
@@ -1291,14 +1292,8 @@ async fn click_button(app: &mut App, id: &str) {
             app.status = "firewall summary".into();
         }
         "fw_open" => {
-            app.status = "firewall open…".into();
-            match crate::firewall::tui_try_open_carrier() {
-                Ok(m) => app.status = m,
-                Err(e) => {
-                    app.detail = format!("{e}");
-                    app.status = "needs elevation — see detail".into();
-                }
-            }
+            app.detail = crate::firewall::tui_summary();
+            app.status = "firewall info shown".into();
         }
         "ssh_cfg" => match crate::magic_cmd::ssh_config_text(&app.paths, None) {
             Ok(txt) => {
@@ -1365,8 +1360,45 @@ fn start_prompt(app: &mut App, kind: PromptKind, title: &str, hint: &str) {
         title: title.into(),
         hint: hint.into(),
         buf: String::new(),
+        detail: String::new(),
     };
     app.status = format!("{title} — type then Enter (Esc cancel)");
+}
+
+fn maybe_open_recovery_modal(app: &mut App) {
+    if app.prompt.kind != PromptKind::None || app.recovery_snooze {
+        return;
+    }
+    let path = app.paths.mesh_recovery_once_file();
+    if !path.exists() {
+        return;
+    }
+    let Ok(body) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    if body.trim().is_empty() {
+        return;
+    }
+    app.prompt = Prompt {
+        kind: PromptKind::RecoveryShow,
+        title: "Mesh recovery codes — save now".into(),
+        hint: "Enter deletes the file · Esc keeps it for `mymesh mesh recovery-show-once`".into(),
+        buf: String::new(),
+        detail: body,
+    };
+}
+
+fn start_allow_create(app: &mut App) {
+    if MeshMasterFile::exists(app.paths.mesh_master_file()) {
+        app.status = "mesh already inited — pick another box (no dual-MMK)".into();
+        return;
+    }
+    start_prompt(
+        app,
+        PromptKind::AllowCreatePassword,
+        "Allow phone create (MMK password)",
+        "new master password — stays on this box",
+    );
 }
 
 fn show_words(app: &mut App) {
@@ -1384,25 +1416,6 @@ fn show_uri(app: &mut App) {
             app.detail = u.clone();
             app.status = format!("uri: {u}");
         }
-    }
-}
-
-async fn start_carrier(app: &mut App) {
-    app.status = "starting carrier…".into();
-    match crate::magic_cmd::start_carrier_ui(&app.paths, 17878).await {
-        Ok((url, pair_qr)) => {
-            app.carrier_url = Some(url.clone());
-            app.detail = format!(
-                "Connect-by-carrier (pair/v1)\n\n\
-Carrier QR (scan with app):\n  {pair_qr}\n\n\
-HTML fallback:\n  {url}\n\n\
-Other machine: mymesh link <host-id>  then approve on phone.\n\
-Firewall: if phone times out, Status → [F] Open or:\n  {}\n",
-                crate::firewall::sudo_firewall_cmd("ufw allow")
-            );
-            app.status = format!("carrier: {url}");
-        }
-        Err(e) => app.status = format!("carrier: {e}"),
     }
 }
 
@@ -1473,7 +1486,7 @@ async fn submit_prompt(app: &mut App) {
                     }
                 }
             };
-            match crate::cmd_arm(&app.paths, secs).await {
+            match crate::cmd_arm(&app.paths, secs, None).await {
                 Ok(()) => app.status = format!("armed ({secs:?} secs)"),
                 Err(e) => app.status = format!("arm: {e}"),
             }
@@ -1529,6 +1542,27 @@ async fn submit_prompt(app: &mut App) {
         PromptKind::DenyRequest => {
             deny_selected_request(app).await;
         }
+        PromptKind::AllowCreatePassword => {
+            if buf.is_empty() {
+                app.status = "password must not be empty".into();
+                return;
+            }
+            let win = CreateWindowFile::mint(300, Some(buf));
+            match win.save(app.paths.create_window_file()) {
+                Ok(()) => {
+                    app.status = "create window open 300s — HTTP admin removed".into();
+                }
+                Err(e) => app.status = format!("allow-create: {e}"),
+            }
+        }
+        PromptKind::RecoveryShow => match take_recovery_once(app.paths.mesh_recovery_once_file()) {
+            Ok(Some(_)) => {
+                app.recovery_snooze = false;
+                app.status = "recovery file deleted after show".into();
+            }
+            Ok(None) => app.status = "recovery file already gone".into(),
+            Err(e) => app.status = format!("recovery: {e}"),
+        },
         PromptKind::ExposePort => {
             let peers = load_peers(&app.paths);
             if peers.is_empty() {
@@ -2017,13 +2051,11 @@ async fn transfer_selected(app: &mut App) {
             app.files.src.iter().find(|e| e.path == path).cloned()
         })
         .collect();
-    if paths.is_empty() {
-        if !app.files.src.is_empty() {
-            let i = app.files.src_sel.min(app.files.src.len() - 1);
-            let e = app.files.src[i].clone();
-            if !e.is_dir && e.name != ".." {
-                paths.push(e);
-            }
+    if paths.is_empty() && !app.files.src.is_empty() {
+        let i = app.files.src_sel.min(app.files.src.len() - 1);
+        let e = app.files.src[i].clone();
+        if !e.is_dir && e.name != ".." {
+            paths.push(e);
         }
     }
     paths.retain(|e| !e.is_dir && e.name != "..");
@@ -2228,8 +2260,6 @@ fn ui(f: &mut TuiFrame, app: &mut App) {
     // Undersized status was a common cause of "half missing" bottom bars on resize.
     let (header_h, action_h, status_h) = if root.height < 12 {
         (3u16, 0u16, 3u16)
-    } else if root.height < 18 {
-        (3, 3, 3)
     } else {
         (3, 3, 3)
     };
@@ -2432,7 +2462,7 @@ fn draw_action_bar(f: &mut TuiFrame, area: Rect, app: &mut App) {
             ("accept", "[y] Accept"),
             ("deny", "[n] Deny"),
             ("link", "[l] Link"),
-            ("carrier", "[C] Carrier"),
+            ("allow_create", "[M] Allow create"),
             ("copy_id", "[c] ID"),
             ("words", "[w] Words"),
             ("quit", "[q] Quit"),
@@ -2500,7 +2530,7 @@ fn draw_action_bar(f: &mut TuiFrame, area: Rect, app: &mut App) {
             x,
             y: inner.y,
             width: bw,
-            height: inner.height.min(1).max(1),
+            height: inner.height.max(1),
         };
         let hot = match id {
             "arm" => ArmState::load(app.paths.arm_file())
@@ -2518,19 +2548,31 @@ fn draw_prompt_overlay(f: &mut TuiFrame, app: &App) {
     if app.prompt.kind == PromptKind::None {
         return;
     }
-    let area = centered_rect(70, 7, f.area());
+    let recovery = app.prompt.kind == PromptKind::RecoveryShow;
+    let area = if recovery {
+        centered_rect(80, 22, f.area())
+    } else {
+        centered_rect(70, 7, f.area())
+    };
     f.render_widget(Clear, area);
-    let text = format!(
-        "{}\n{}\n\n> {}\n\nEnter confirm · Esc cancel",
-        app.prompt.title, app.prompt.hint, app.prompt.buf
-    );
+    let text = if recovery {
+        format!(
+            "{}\n{}\n\n{}\n\nEnter deletes file · Esc keeps it",
+            app.prompt.title, app.prompt.hint, app.prompt.detail
+        )
+    } else {
+        format!(
+            "{}\n{}\n\n> {}\n\nEnter confirm · Esc cancel",
+            app.prompt.title, app.prompt.hint, app.prompt.buf
+        )
+    };
     f.render_widget(
         Paragraph::new(text)
             .block(
                 Block::default()
                     .borders(Borders::ALL)
-                    .title(" input ")
-                    .border_style(Style::default().fg(C_ACCENT))
+                    .title(if recovery { " recovery " } else { " input " })
+                    .border_style(Style::default().fg(if recovery { C_WARN } else { C_ACCENT }))
                     .style(Style::default().bg(Color::Rgb(24, 24, 36))),
             )
             .wrap(Wrap { trim: false }),
@@ -2629,14 +2671,6 @@ fn draw_home(f: &mut TuiFrame, area: Rect, app: &App) {
             }
         }
     }
-    if let Some(url) = &app.carrier_url {
-        left_lines.push(Line::from(Span::styled(
-            "Carrier active",
-            Style::default().fg(C_OK).add_modifier(Modifier::BOLD),
-        )));
-        left_lines.push(Line::from(Span::raw(format!("  {url}"))));
-        left_lines.push(Line::from(""));
-    }
     left_lines.push(Line::from(""));
     left_lines.push(Line::from(Span::styled(
         format!("Pending joins ({})", pending.len()),
@@ -2670,29 +2704,37 @@ fn draw_home(f: &mut TuiFrame, area: Rect, app: &App) {
         cols[0],
     );
 
-    // QR panel
-    let mut qr_lines = vec![Line::from(Span::styled(
-        "Scan / share join URI",
+    // QR panel: device join URI QR (for mymesh link)
+    let mut qr_lines: Vec<Line<'static>> = vec![Line::from(Span::styled(
+        "Device join QR (24-word pairing)",
         Style::default().fg(C_MUTED),
     ))];
     if let Some(id) = id {
-        if let Ok(uri) = device_join_uri(&id.device_id()) {
+        let uri = device_join_uri(&id.device_id()).unwrap_or_default();
+        qr_lines.push(Line::from(Span::styled(
+            uri.clone(),
+            Style::default().fg(C_ACCENT),
+        )));
+        qr_lines.push(Line::from(""));
+        for row in qr_half_block_lines(&uri) {
             qr_lines.push(Line::from(Span::styled(
-                uri.clone(),
-                Style::default().fg(C_ACCENT),
+                row,
+                Style::default().fg(C_TEXT).bg(C_PANEL),
             )));
-            qr_lines.push(Line::from(""));
-            for row in qr_half_block_lines(&uri) {
-                qr_lines.push(Line::from(Span::styled(
-                    row,
-                    Style::default().fg(C_TEXT).bg(C_PANEL),
-                )));
-            }
         }
+        qr_lines.push(Line::from(""));
+        qr_lines.push(Line::from(Span::styled(
+            "Other machine: mymesh link <this-id-or-words>",
+            Style::default().fg(C_MUTED),
+        )));
+        qr_lines.push(Line::from(Span::styled(
+            "Then: mymesh requests accept <joiner>",
+            Style::default().fg(C_MUTED),
+        )));
     }
     f.render_widget(
         Paragraph::new(qr_lines)
-            .block(panel("QR · half-block"))
+            .block(panel("QR · link this device"))
             .wrap(Wrap { trim: false }),
         cols[1],
     );
@@ -3252,7 +3294,7 @@ async fn mesh_sync_all(paths: &Paths) -> anyhow::Result<usize> {
     use mymesh_core::{Config, DeviceStore, MeshState};
     use mymesh_crypto::Identity;
     use mymesh_protocol::{decode_msg, encode_msg, ChannelId, ControlMessage, Frame};
-    use mymesh_session::{apply_membership, build_announce};
+    use mymesh_session::{apply_membership_gossip, build_announce};
     let identity = Identity::load_or_create(paths.identity_file())?;
     let cfg = Config::load(paths.config_file())?;
     let store = DeviceStore::open(paths.devices_file())?;
@@ -3301,7 +3343,7 @@ async fn mesh_sync_all(paths: &Paths) -> anyhow::Result<usize> {
                     .is_ok()
                 {
                     let mut store = DeviceStore::open(paths.devices_file())?;
-                    added += apply_membership(
+                    added += apply_membership_gossip(
                         &mut store,
                         &paths.mesh_file(),
                         &from_id,

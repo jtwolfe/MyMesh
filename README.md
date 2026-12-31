@@ -1,20 +1,10 @@
 # MyMesh
 
-**Peer-to-peer remote access without port forwards.**
+**Retired standalone experiment for small, personally managed networks.** This source snapshot builds on [v0.1.0-alpha.5](https://github.com/jtwolfe/MyMesh/tree/v0.1.0-alpha.5). It includes subsequent cleanup and keeps the alpha.5 version string. Record the Git revision for reproducibility. No further releases or security maintenance are planned. Use only in a controlled lab.
 
-Link your own machines with a one-time approval, then open a remote shell, copy files, SSH, or reach local web services over an encrypted P2P path ([iroh](https://iroh.computer): QUIC, NAT hole punching, relay fallback).
+MyMesh links explicitly approved devices over iroh (QUIC with relay fallback). The normal link flow uses a device ID or 24 words and host approval. [Direct phone enrollment](docs/USAGE.md#direct-phone-enrollment) records a separate person binding. The Carrier HTTP pairing and administration endpoints were removed.
 
-Inspired by **Signal linked devices** (explicit trust) and **Syncthing** (dial by device id, not IP).
-
-| | |
-|--|--|
-| **Status** | **v0.1.0-alpha.3** — early adopters; CLI may still change |
-| **License** | Apache-2.0 OR MIT |
-| **Repo** | https://github.com/jtwolfe/MyMesh |
-
----
-
-## What works (alpha.3)
+## Capabilities
 
 | Capability | How |
 |------------|-----|
@@ -28,21 +18,19 @@ Inspired by **Signal linked devices** (explicit trust) and **Syncthing** (dial b
 | **SSH over mesh** | `ssh-config` + `proxy-ssh` → peer `127.0.0.1:22` |
 | **TCP tunnels** | `expose`, magic auto-ports, SOCKS5 for browsers |
 | **Userspace DNS** | `127.0.0.1:5353` answers `*.mym` (not system-wide by default) |
-| **Connect-by-carrier** | Phone scans QR; phone is **not** a mesh node |
 | **Firewall helpers** | Explicit `mymesh firewall …` for ufw/firewalld (never auto-open) |
 | **TUI** | Default when you run `mymesh` with no args |
 
-## What does *not* work yet (honest)
+## Limits
 
 | Area | Status |
 |------|--------|
 | System-wide `ping laptop.mym` | Needs you to wire OS DNS to MyMesh; ICMP not tunneled |
-| Full L3 VPN / TUN | Not a goal for alpha.3 |
+| Full L3 VPN / TUN | Outside scope |
 | Desktop / remote GUI control | Stub only |
 | Native GUI / web admin | Not built (TUI is the UI) |
-| Android “carrier as mesh node” app | Future |
-| Packages (deb/rpm/AUR) + one-line curl installer | Planned |
-| CI (Linux) | Workflow present, **disabled** |
+| Packages (deb/rpm/AUR) | Source installer only |
+| CI (Linux) | Build and test workflow in .github/workflows |
 | Stable API / CLI freeze | **No** — alpha |
 
 MyMesh is **not** Tailscale/WireGuard and **not** a drop-in public OpenSSH replacement. It is a **personal mesh** for machines you explicitly link.
@@ -64,8 +52,7 @@ MyMesh is **not** Tailscale/WireGuard and **not** a drop-in public OpenSSH repla
 ```bash
 git clone https://github.com/jtwolfe/MyMesh.git
 cd MyMesh
-git checkout v0.1.0-alpha.3   # or main
-cargo build --release -p mymesh-cli
+cargo build --locked --release -p mymesh-cli
 
 ./target/release/mymesh init --label laptop
 ./target/release/mymesh install          # ~/.local/bin + user unit + completions
@@ -73,6 +60,8 @@ systemctl --user enable --now mymesh.service
 systemctl --user status mymesh
 mymesh --version
 ```
+
+For a binary-only install from the repository default branch, review and run `./install.sh`. It clones the selected branch independently of the current checkout. See `./install.sh --help` for overrides.
 
 Prefer **user install** (no root). Root install prints a strong warning and needs override — see [docs/INSTALL-POLICY.md](docs/INSTALL-POLICY.md).
 
@@ -123,7 +112,7 @@ mymesh cp ./file desktop:~/file
 mymesh                          # TUI
 ```
 
-### 4. SSH (alpha.3)
+### 4. SSH
 
 ```bash
 # remote must run sshd; mesh path must work (ping first)
@@ -148,15 +137,26 @@ Linking model: **[docs/JOIN.md](docs/JOIN.md)**
 
 ## Documentation map
 
+Use the usage, join and security guides for this snapshot. Wave plans, Carrier contracts, demos and roadmaps preserve historical context. Their HTTP procedures are obsolete.
+
 | Doc | Contents |
 |-----|----------|
+| **[docs/REWORK-UNIFY.md](docs/REWORK-UNIFY.md)** | Design: strip carrier, unify pairing |
 | **[docs/USAGE.md](docs/USAGE.md)** | Comprehensive CLI + TUI + SSH + SOCKS + ops |
 | [docs/ALPHA-3.md](docs/ALPHA-3.md) | Magic plane design & limits |
-| [docs/JOIN.md](docs/JOIN.md) | Arming, ids, carrier, SPAKE |
-| [docs/SECURITY.md](docs/SECURITY.md) | Threat model (alpha) |
+| [docs/JOIN.md](docs/JOIN.md) | Arming, device ids, 24-word join, SPAKE |
+| [docs/PAIR-V2.md](docs/PAIR-V2.md) | S0: pair v2 wire, nonce, confirm 4-4, not_bound |
+| [docs/DEMO-PAIR.md](docs/DEMO-PAIR.md) | Wave A E2E: dual-scan+confirm; mock-pair-host lab-only |
+| [docs/MASTER-KEY.md](docs/MASTER-KEY.md) | S0: mesh master key / policy root |
+| [docs/RECOVERY.md](docs/RECOVERY.md) | Dual-authority recovery runbooks (lost phone/MMK, guest, rotate, backup) |
+| [docs/GRANTS.md](docs/GRANTS.md) | S0: grant schema |
+| [docs/GUEST.md](docs/GUEST.md) | S0: guest membership (no full roster) |
+| [docs/CARRIER-NEXT.md](docs/CARRIER-NEXT.md) | S0–S9 design (MyMesh + Carrier next phase) |
+| [docs/SECURITY.md](docs/SECURITY.md) | Operator security model (alpha) |
+| [docs/THREATS.md](docs/THREATS.md) | Threat catalog + S9 control checklist C1–C7 |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Crate layout, endpoint ownership |
 | [docs/INSTALL-POLICY.md](docs/INSTALL-POLICY.md) | User vs root install |
-| [docs/ROADMAP.md](docs/ROADMAP.md) | What’s next |
+| [docs/ROADMAP.md](docs/ROADMAP.md) | Historical plan |
 | [docs/v0.1-promotion-goals.md](docs/v0.1-promotion-goals.md) | Maintainability gates before non-alpha v0.1 |
 | [CHANGELOG.md](CHANGELOG.md) | Release notes |
 | [docs/PROTOCOL.md](docs/PROTOCOL.md) | Frame notes |
@@ -173,7 +173,7 @@ crates/
   mymesh-crypto    identity, SPAKE2, 24-word ids
   mymesh-protocol  frames + messages
   mymesh-net       iroh transport, dial proxy, mailboxes
-  mymesh-session   join, agent, mesh sync, magic, carrier, TCP tunnel
+  mymesh-session   join, agent, mesh sync, magic, TCP tunnel
   mymesh-terminal  PTY host/client
   mymesh-files     sandboxed transfer
   mymesh-desktop   stub (deferred)
@@ -190,22 +190,9 @@ crates/
 - A compromised linked peer with Terminal+Files is powerful — unlink / kick promptly
 - Firewall helper is **explicit only**; never opens ports by itself
 
----
-
-## Roadmap snapshot
-
-| Release | Focus |
-|---------|--------|
-| **v0.1.0-alpha.1** | Link + shell + cp |
-| **v0.1.0-alpha.2** | Install, TUI, mesh gossip, kick |
-| **v0.1.0-alpha.3** | Magic names, SSH, SOCKS, carrier, labels (**this**) |
-| Later | System DNS helper, packages, GUI, desktop, CI |
+Historical threat model and S9 controls **C1–C7** (session fixation, wrong joiner, backup theft, guest residual, topology MITM, facet bleed, decide rate limits): **[docs/THREATS.md](docs/THREATS.md)** · operator notes: **[docs/SECURITY.md](docs/SECURITY.md)**
 
 ---
-
-## Contributing / feedback
-
-Alpha: expect breakage. Issues and PRs welcome.
 
 ## License
 

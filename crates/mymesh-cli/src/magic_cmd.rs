@@ -1,14 +1,10 @@
-//! Alpha.3 magic: names, hosts, ssh config, tcp expose, DNS/socks status, carrier.
+//! Alpha.3 magic: names, hosts, ssh config, tcp expose, DNS/socks status.
 use anyhow::{bail, Result};
 use console::style;
 use mymesh_core::{mesh_ip_string, Config, DeviceLabel, DeviceStore, Paths, TrustState};
-use mymesh_crypto::{parse_device_id, Identity};
-use mymesh_session::{
-    carrier_pending_path, client_bridge, run_join_as_guest, start_carrier, Session,
-};
-use qrcode::QrCode;
+use mymesh_crypto::Identity;
+use mymesh_session::{client_bridge, Session};
 use std::net::SocketAddr;
-use std::time::Duration;
 
 use crate::resolve_device_pub;
 
@@ -19,15 +15,15 @@ pub async fn cmd_hosts(paths: &Paths, group: Option<String>) -> Result<()> {
     let id = Identity::load_or_create(paths.identity_file())?;
     let local = id.device_id();
     println!(
-        "{:<18} {:<16} {:<14} {}",
-        "NAME", "MESH-IP", "ID", "ALIASES/GROUPS"
+        "{:<18} {:<16} {:<14} ALIASES/GROUPS",
+        "NAME", "MESH-IP", "ID"
     );
     println!(
-        "{:<18} {:<16} {:<14} {}",
+        "{:<18} {:<16} {:<14} *.{domain}",
         format!("{} (self)", cfg.device_label),
         mesh_ip_string(&local),
         local.short(),
-        format!("*.{domain}")
+        domain = domain
     );
     for d in store.list() {
         if d.trust != TrustState::Trusted {
@@ -375,112 +371,9 @@ pub async fn cmd_expose(
     }
 }
 
-pub async fn cmd_carrier(paths: &Paths, port: u16) -> Result<()> {
-    let identity = Identity::load_or_create(paths.identity_file())?;
-    let cfg = Config::load(paths.config_file())?;
-    // clear pending
-    let pend = carrier_pending_path(paths);
-    let _ = std::fs::remove_file(&pend);
-
-    let handle = start_carrier(
-        paths.clone(),
-        Identity::from_secret_bytes(identity.to_secret_bytes()),
-        cfg.device_label.clone(),
-        port,
-        None,
-    )
-    .await?;
-
-    println!("{}", style("connect by carrier").bold());
-    println!("  pair API  {}/pair/v1", handle.host_base);
-    println!("  page      {}  (deprecated HTML fallback)", handle.url);
-    println!();
-    println!("  scan this QR with Carrier (same LAN):");
-    println!("  {}", handle.pair_qr);
-    if let Ok(code) = QrCode::new(handle.pair_qr.as_bytes()) {
-        let qr = code
-            .render::<char>()
-            .quiet_zone(false)
-            .module_dimensions(2, 1)
-            .build();
-        println!("{qr}");
-    }
-    println!();
-    println!("Join path: other machine runs  mymesh link <this-host-id>");
-    println!("Phone approves via pair/v1 (JoinStore). HTML paste path still works as fallback.");
-    println!("Waiting for join approval or phone paste… (Ctrl+C to cancel)");
-
-    loop {
-        if pend.exists() {
-            let uri = std::fs::read_to_string(&pend)?.trim().to_string();
-            let _ = std::fs::remove_file(&pend);
-            if uri.is_empty() {
-                continue;
-            }
-            println!(
-                "{} got peer from phone — dialing join…",
-                style("ok").green().bold()
-            );
-            let host_id = parse_join_target(&uri)?;
-            let mut store = DeviceStore::open(paths.devices_file())?;
-            let sock = std::path::PathBuf::from(&cfg.daemon.control_socket);
-            match mymesh_net::connect_mesh(&identity, host_id, &sock).await {
-                Ok((conn, transport)) => {
-                    match run_join_as_guest(
-                        conn,
-                        &identity,
-                        &cfg.device_label,
-                        &mut store,
-                        &paths.mesh_file(),
-                        mymesh_core::Capability::all(),
-                    )
-                    .await
-                    {
-                        Ok(peer) => {
-                            println!(
-                                "{} linked via carrier to {} ({})",
-                                style("ok").green().bold(),
-                                peer.label,
-                                peer.id.short()
-                            );
-                            if let Some(tr) = transport {
-                                tr.shutdown().await;
-                            }
-                            return Ok(());
-                        }
-                        Err(e) => {
-                            eprintln!("join failed: {e}");
-                            if let Some(tr) = transport {
-                                tr.shutdown().await;
-                            }
-                        }
-                    }
-                }
-                Err(e) => {
-                    eprintln!("connect failed: {e}");
-                }
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(400)).await;
-    }
-}
-
-fn parse_join_target(uri: &str) -> Result<mymesh_core::DeviceId> {
-    // mymesh://join/<hex> or raw hex/words
-    let s = uri.trim();
-    if let Some(rest) = s.strip_prefix("mymesh://join/") {
-        let hex = rest.split(&['?', '#'][..]).next().unwrap_or(rest);
-        return Ok(parse_device_id(hex)?);
-    }
-    if let Some(rest) = s.strip_prefix("mymesh://") {
-        return Ok(parse_device_id(rest.split('/').next().unwrap_or(rest))?);
-    }
-    Ok(parse_device_id(s)?)
-}
-
 pub fn print_magic_help() {
     println!(
-        r#"MyMesh magic plane (alpha.3)
+        r#"MyMesh magic plane
 
   mymesh serve              # agent + DNS + SOCKS + auto port forwards + probes
   mymesh hosts              # names, mesh IPs, groups
@@ -491,7 +384,11 @@ pub fn print_magic_help() {
   mymesh ssh-config         # print Host *.mym ProxyCommand block
   mymesh proxy-ssh <host>   # used by OpenSSH ProxyCommand
   mymesh expose <dev> <port> [--local N]
-  mymesh carrier            # connect-by-carrier (phone QR page)
+
+Pairing:
+  mymesh connect-request allow  # arm host for joins
+  mymesh link <device-id>       # join from another machine (24 words or hex)
+  mymesh requests accept <id>   # approve pending request
 
 Browser:
   export ALL_PROXY=socks5://127.0.0.1:18080
@@ -588,73 +485,4 @@ pub fn magic_status_text(paths: &Paths) -> Result<String> {
         cfg.magic.socks_bind,
         cfg.magic.dns_bind,
     ))
-}
-
-/// Start carrier HTTP + pair/v1; returns HTML page URL and pair QR deep link.
-pub async fn start_carrier_ui(paths: &Paths, port: u16) -> Result<(String, String)> {
-    let identity = Identity::load_or_create(paths.identity_file())?;
-    let cfg = Config::load(paths.config_file())?;
-    let pend = carrier_pending_path(paths);
-    let _ = std::fs::remove_file(&pend);
-    // Arm *before* start so bootstrap token in pair_qr matches arm.until
-    let _ = mymesh_core::ArmState::arm(paths.arm_file(), 900);
-    let handle = start_carrier(
-        paths.clone(),
-        Identity::from_secret_bytes(identity.to_secret_bytes()),
-        cfg.device_label.clone(),
-        port,
-        None,
-    )
-    .await?;
-    Ok((handle.url, handle.pair_qr))
-}
-
-/// If phone posted a peer URI, complete join. Returns Some(msg) when done/attempted.
-pub async fn poll_carrier_join(paths: &Paths) -> Result<Option<String>> {
-    let pend = carrier_pending_path(paths);
-    if !pend.exists() {
-        return Ok(None);
-    }
-    let uri = std::fs::read_to_string(&pend)?.trim().to_string();
-    let _ = std::fs::remove_file(&pend);
-    if uri.is_empty() {
-        return Ok(None);
-    }
-    let identity = Identity::load_or_create(paths.identity_file())?;
-    let cfg = Config::load(paths.config_file())?;
-    let host_id = parse_join_target(&uri)?;
-    let mut store = DeviceStore::open(paths.devices_file())?;
-    let sock = std::path::PathBuf::from(&cfg.daemon.control_socket);
-    match mymesh_net::connect_mesh(&identity, host_id, &sock).await {
-        Ok((conn, transport)) => {
-            match run_join_as_guest(
-                conn,
-                &identity,
-                &cfg.device_label,
-                &mut store,
-                &paths.mesh_file(),
-                mymesh_core::Capability::all(),
-            )
-            .await
-            {
-                Ok(peer) => {
-                    if let Some(tr) = transport {
-                        tr.shutdown().await;
-                    }
-                    Ok(Some(format!(
-                        "carrier linked → {} ({})",
-                        peer.label,
-                        peer.id.short()
-                    )))
-                }
-                Err(e) => {
-                    if let Some(tr) = transport {
-                        tr.shutdown().await;
-                    }
-                    Ok(Some(format!("carrier join failed: {e}")))
-                }
-            }
-        }
-        Err(e) => Ok(Some(format!("carrier connect failed: {e}"))),
-    }
 }

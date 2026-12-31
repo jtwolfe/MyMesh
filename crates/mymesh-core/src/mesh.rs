@@ -25,6 +25,16 @@ pub struct MeshState {
     /// Monotonic generation bumped on local roster changes (for dirty sync).
     #[serde(default)]
     pub roster_generation: u64,
+    /// Optional mirror of live MMK fingerprint (set on `mesh init` / unlock paths).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mrk_fingerprint: Option<String>,
+    /// Device that ran `mesh init` (creator). Host-local admin on that node;
+    /// remote Admin still requires explicit grant or MRK proof (KD15).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creator_device_id: Option<DeviceId>,
+    /// Household display name set at first `mesh init` / `POST /meshes`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -43,6 +53,9 @@ impl MeshState {
             last_sync: None,
             last_kick_notice: None,
             roster_generation: 0,
+            mrk_fingerprint: None,
+            creator_device_id: None,
+            display_name: None,
         }
     }
 
@@ -135,10 +148,7 @@ impl PendingKickStore {
         let kicks = if path.exists() {
             let raw = std::fs::read_to_string(&path)?;
             let file: PendingKickFile = serde_json::from_str(&raw)?;
-            file.kicks
-                .into_values()
-                .map(|k| (k.target_id, k))
-                .collect()
+            file.kicks.into_values().map(|k| (k.target_id, k)).collect()
         } else {
             HashMap::new()
         };
@@ -147,7 +157,7 @@ impl PendingKickStore {
 
     pub fn list(&self) -> Vec<&PendingKick> {
         let mut v: Vec<_> = self.kicks.values().collect();
-        v.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        v.sort_by_key(|b| std::cmp::Reverse(b.created_at));
         v
     }
 
@@ -176,7 +186,10 @@ impl PendingKickStore {
             let complete = k.delivered_to_target
                 && k.expected.iter().all(|e| k.acks.contains(e) || *e == from);
             // also complete if force and delivered
-            let complete = complete || (k.force && k.delivered_to_target && k.acks.len() >= k.expected.len().saturating_sub(0));
+            let complete = complete
+                || (k.force
+                    && k.delivered_to_target
+                    && k.acks.len() >= k.expected.len().saturating_sub(0));
             Some(complete)
         } else {
             None

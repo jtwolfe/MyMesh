@@ -2,6 +2,18 @@
 
 All notable changes to MyMesh are documented here. Versions follow `0.1.0-alpha.N`.
 
+## Retirement snapshot (unreleased)
+
+Aligned the workspace version with alpha.5, corrected CLI help and completions, isolated installer cleanup, and bounded direct enrollment while guarding against a second agent endpoint.
+
+## [0.1.0-alpha.5]
+
+The phone displays the six-digit challenge. The node operator enters it locally. Enrollment results serialize the device ID as hex.
+
+## [0.1.0-alpha.4]
+
+Preserved device join and removed Carrier HTTP pairing and administration. Added direct QR enrollment, owner operations over the mesh, Linux CI and tag publishing.
+
 ## [0.1.0-alpha.3] — 2026-08-02
 
 Focus: names, SSH, TCP tunnels, SOCKS, DNS, carrier join, dial proxy.

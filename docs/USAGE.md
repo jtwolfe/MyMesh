@@ -1,15 +1,19 @@
-# MyMesh usage guide (v0.1.0-alpha.3)
+# MyMesh usage guide
 
-This is the practical reference for day-to-day use. For design limits of the magic plane see [ALPHA-3.md](ALPHA-3.md). For linking security see [JOIN.md](JOIN.md) and [SECURITY.md](SECURITY.md).
+This retired experiment is based on alpha.5. See [JOIN.md](JOIN.md) for device linking and [SECURITY.md](SECURITY.md) for trust limits.
 
----
+## Direct phone enrollment
+
+For a person binding, use a compatible phone peer. Stop the foreground agent or run `systemctl --user stop mymesh.service` first. Run `mymesh enroll start --timeout 60`, scan the node QR with the phone, and type the six digits shown on the phone into the node. The window is 1–120 seconds (default 120), including code entry. Check `mymesh enroll status` and `mymesh enroll list`. Restart the agent afterward with `systemctl --user start mymesh.service` if previously enabled.
+
+Direct enrollment uses iroh and a human challenge. It skips the signed person proof checked by offline `enroll add`. A binding does not grant device membership or transfer the mesh master key. Device join and the optional SPAKE mailbox flow are separate. No Carrier HTTP listener or firewall opening is needed.
 
 ## Concepts
 
 | Term | Meaning |
 |------|---------|
 | **Identity** | Ed25519 key; **DeviceId** = iroh EndpointId (hex or 24 BIP39 words) |
-| **Agent / serve** | Long-lived process: accepts sessions, mesh sync, magic plane, **owns the only iroh endpoint** |
+| **Agent / serve** | Long-lived process: sessions, mesh sync, magic plane, **the only iroh endpoint** |
 | **Dial proxy** | Unix socket (`$XDG_RUNTIME_DIR/mymesh.sock`) so CLI/TUI dial *through* the agent |
 | **Trust** | Device record `Trusted` / `Pending` / `Revoked` |
 | **Arm** | Host temporarily accepts new join requests |
@@ -95,24 +99,6 @@ mymesh connect-request deny         # disarm early
 ```
 
 Arm auto-disarms after accept / timeout.
-
-### Connect-by-carrier (phone as scanner)
-
-Phone must reach the **carrier HTTP page** on one machine (same LAN, or open carrier port carefully).
-
-```bash
-# Machine A
-mymesh carrier                      # prints URL + QR; page on :17878 by default
-# scan QR with phone
-
-# Machine B
-mymesh id --uri                     # show URI/QR
-# paste/scan into phone page
-
-# A completes join over iroh (not through the phone as a node)
-```
-
-If the phone cannot load the page, check **host firewall** (see below). Carrier binds `0.0.0.0` so LAN clients can connect.
 
 ### Optional: SPAKE + local mailbox
 
@@ -293,31 +279,23 @@ mymesh expose laptop 7878 --local-port 17878
 
 ## Firewall helper (explicit only)
 
-MyMesh **never** opens firewall ports by default. Carrier HTTP (`TCP 17878`) often needs a hole on the host running `mymesh carrier`.
+MyMesh **never** opens firewall ports by default. Mesh traffic typically works without firewall changes (iroh uses outbound + relays).
 
 ```bash
 mymesh firewall explain             # ports & rationale
 mymesh firewall status
-mymesh firewall ufw allow|deny|status
-mymesh firewall firewalld allow|deny|status
+mymesh firewall ufw
+mymesh firewall firewalld
 ```
 
-If not root, errors include the exact:
-
-```bash
-sudo /path/to/mymesh firewall ufw allow
-```
-
-TUI may try `pkexec` for elevation when available.
-
-**Note:** iroh mesh traffic usually does **not** need UFW opens (outbound + relays). Localhost sshd is not blocked by UFW.
-
----
+These commands inspect firewall status.
 
 ## Mesh membership & kicks
 
 ```bash
 mymesh mesh
+mymesh mesh init                    # first MMK on this box (TTY prints recovery codes)
+mymesh mesh recovery-show-once      # print + delete mesh-recovery-once.txt
 mymesh mesh sync
 mymesh kick <device>                # interactive double confirm
 ```
@@ -337,13 +315,13 @@ mymesh tui
 
 | Area | Actions (representative) |
 |------|---------------------------|
-| **Home** | Status, arm, carrier, link join, copy id/uri/qr, install/service refresh |
+| **Home** | Status, arm, link join, copy id/uri/qr, install/service refresh |
 | **Peers** | Select peer, ping/bw/metrics, kick, labels, navigate tools |
 | **Files** | Dual pane, multi-select, any→any node, auto refresh |
 | **Term** | Peer select, interactive PTY (Ctrl+D detaches cleanly) |
 | **Status** | Agent/unit, magic, firewall explain, ssh-config preview |
 
-CLI-only (by design for alpha.3): SPAKE mailbox paths, full `reset`, some firewall edge cases without elevation.
+CLI-only: SPAKE mailbox paths, full `reset`, some firewall edge cases without elevation.
 
 ---
 
@@ -396,6 +374,8 @@ mymesh demo pair                    # local SPAKE demo
 mymesh mailbox                      # HTTP SPAKE mailbox server
 ```
 
+Wave A pair product demo (dual-scan + confirm, two-agent harness, lab honesty): **[DEMO-PAIR.md](DEMO-PAIR.md)**.
+
 ---
 
 ## Quick diagnosis flowchart
@@ -409,8 +389,6 @@ ping ok, ssh hangs?
   → alpha.3+ both sides? sshd on remote? proxy-ssh stderr?
 browser *.mym fails?
   → SOCKS5h to socks_bind? service listening on peer?
-carrier phone timeout?
-  → firewall explain + ufw allow carrier port?
 ```
 
 ---
@@ -419,5 +397,10 @@ carrier phone timeout?
 
 - [ALPHA-3.md](ALPHA-3.md) — magic plane  
 - [JOIN.md](JOIN.md) — pairing details  
-- [SECURITY.md](SECURITY.md) — threat model  
+- [PAIR-V2.md](PAIR-V2.md) · [DEMO-PAIR.md](DEMO-PAIR.md) · [MASTER-KEY.md](MASTER-KEY.md) · [GRANTS.md](GRANTS.md) · [GUEST.md](GUEST.md)  
+- [RECOVERY.md](RECOVERY.md) — dual-authority recovery runbooks  
+- [SECURITY.md](SECURITY.md) — operator security model  
+- [THREATS.md](THREATS.md) — threat catalog + S9 control checklist C1–C7  
+- [REWORK-UNIFY.md](REWORK-UNIFY.md) — design direction
+
 - [ROADMAP.md](ROADMAP.md) — next releases  

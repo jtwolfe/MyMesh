@@ -1,6 +1,6 @@
 # Linking devices
 
-**Release:** v0.1.0-alpha.1
+This guide covers device trust. For separate person bindings see [direct phone enrollment](USAGE.md#direct-phone-enrollment).
 
 ## Default model (recommended)
 
@@ -50,7 +50,7 @@ After a successful link, the allowlist is identity-based. A laptop that leaves h
 |------|-------------|
 | **Hex** | Canonical 32-byte public key, 64 hex characters |
 | **Words** | BIP39 English, **24 words**, same 32 bytes + checksum |
-| **URI** | `mymesh:v1:join:<hex>` — for QR generators / future scanners |
+| **URI** | `mymesh:v1:join:<hex>` — for QR generators |
 
 ```bash
 mymesh id
@@ -71,7 +71,7 @@ For labs, shared directories, or experiments **without** the request/accept path
 mymesh link --local
 # prints a short code like 254-sail-falcon
 
-# guest
+# guest (SPAKE peer — not mesh_role=guest; see GUEST.md for share-one-device)
 mymesh link --code 254-sail-falcon --local
 ```
 
@@ -93,20 +93,19 @@ Also: `--mailbox-dir /path`, `MYMESH_MAILBOX=http://host:port` with `mymesh mail
 
 ---
 
-## See also
-
-- [SECURITY.md](SECURITY.md) — trust and arming model  
-- [ROADMAP.md](ROADMAP.md) — alpha.2 install/TUI  
-
 ## Mesh membership (gossip)
 
-After a join is accepted, the host sends a **membership snapshot** of all trusted
-devices. The joiner merges them into its allowlist, so peers that only linked to
+After a **member** join is accepted, the host sends a **membership snapshot** of all trusted
+**member** devices. The joiner merges them into its allowlist, so peers that only linked to
 the hub also learn about each other.
 
 - `mymesh mesh status` — mesh id + roster  
 - `mymesh mesh sync` — pull/push membership with each trusted peer (agents must run)  
 - Session gossip: agents also push snapshots on connect  
+
+**Guest exception (S0 contract):** guests do **not** receive mesh-wide `MembershipSnapshot`. See [GUEST.md](GUEST.md).
+
+---
 
 ## Kick from mesh
 
@@ -123,6 +122,8 @@ Effects:
 3. Local remove of the target
 4. Kicked node clears its mesh roster and writes `kick-notice.txt`
 
+Kick is the primary tool for **members**. For **guests**, use grant revoke ([GRANTS.md](GRANTS.md), [GUEST.md](GUEST.md)).
+
 ## Pending kicks
 
 If the kickee is offline, every mesh member stores a **pending kick**. When the
@@ -134,12 +135,34 @@ The kickee then sends **KickLeaveAck** to all known peers so the mesh converges.
 - Agent: mesh push on dirty roster + **validate every 60s**  
 - TUI Peers: `[K]` kick, `[F]` force, `[g]` sync, pending list
 
-## Connect-by-carrier (alpha.3)
+---
 
-Phone acts as a **scanner only**. See [USAGE.md](USAGE.md) and [ALPHA-3.md](ALPHA-3.md).
+## Linking ceremonies
 
-```bash
-mymesh carrier          # machine A
-mymesh id --uri         # machine B → phone page
-```
+| Ceremony | Phone? | Success |
+|----------|--------|---------|
+| **CLI link** (24-word / hex) | No | Both Trusted **members**; full roster snapshot |
+| **Guest share** | Optional | Bilateral trust + Grant; **no full roster** — [GUEST.md](GUEST.md) |
+| **Master key bootstrap** | No | [MASTER-KEY.md](MASTER-KEY.md) |
 
+**Note:** Carrier HTTP pairing (`pair/v1`, `pair/v2`, `/mesh/v1`) removed per [REWORK-UNIFY.md](REWORK-UNIFY.md). 24-word device-to-device join is the primary pairing mechanism.
+
+---
+
+## Admin capability (migration note)
+
+- Default member grant remains **without** `Admin` (terminal/files/desktop/tcp).
+- Host-local CLI always retains node admin (filesystem trust).
+- After mesh master key init (S3), remote Admin is explicit: MMK proof, person owner, or `devices grant-admin`. See [MASTER-KEY.md](MASTER-KEY.md) and [SECURITY.md](SECURITY.md).
+
+---
+
+## See also
+
+- [MASTER-KEY.md](MASTER-KEY.md) — mesh master key / policy root  
+- [GRANTS.md](GRANTS.md) — grant schema  
+- [GUEST.md](GUEST.md) — guest membership; no full roster  
+- [SECURITY.md](SECURITY.md) — trust and arming model  
+- [REWORK-UNIFY.md](REWORK-UNIFY.md) — design direction  
+- [ROADMAP.md](ROADMAP.md) — release plan  
+- [USAGE.md](USAGE.md) / [ALPHA-3.md](ALPHA-3.md) — magic plane  

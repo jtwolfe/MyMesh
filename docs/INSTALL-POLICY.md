@@ -1,3 +1,5 @@
+> Historical design and procedures. The standalone experiment is retired. Carrier HTTP routes were removed. See [current usage](USAGE.md).
+
 # Install policy (target design)
 
 This describes **intended** behavior for **v0.1.0-alpha.2+**.  
