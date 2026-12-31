@@ -1,3 +1,5 @@
+> Historical design and procedures. The standalone experiment is retired. Carrier HTTP routes were removed. See [current usage](USAGE.md).
+
 # Grants — S0 contract
 
 | Field | Value |

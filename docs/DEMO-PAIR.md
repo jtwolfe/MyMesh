@@ -1,3 +1,5 @@
+> Historical design and procedures. The standalone experiment is retired. Carrier HTTP routes were removed. See [current usage](USAGE.md).
+
 # Pair E2E demo (Wave A — dual-scan + confirm)
 
 **Status:** Product demo for **pair/v2** dual-scan + confirm-on-machine (Wave A exit).  

@@ -10,7 +10,7 @@ on:
     branches: [rework/unify]
     tags: ['v*']
   pull_request:
-    branches: [rework/unify]
+    branches: [main, rework/unify]
 
 permissions:
   contents: read
@@ -51,6 +51,7 @@ jobs:
         run: |
           ./target/release/mymesh --help
           ./target/release/mymesh demo pair
+          bash scripts/smoke-enroll.sh
 
       - name: Upload binary artifact
         uses: actions/upload-artifact@v4

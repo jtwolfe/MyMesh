@@ -1,16 +1,13 @@
 #!/usr/bin/env bash
-# MyMesh source install helper (v0.1.0-alpha.1)
-# Builds the CLI from this repo. Does NOT install a systemd service yet.
-# See docs/INSTALL-POLICY.md for the planned install model.
+# Retired MyMesh experiment — build from the selected source revision.
+# Builds the CLI from this repo. Does not install a systemd service.
+# See docs/INSTALL-POLICY.md for the install model.
 # MyMesh installer — builds from source on Linux and installs the mymesh binary.
 set -euo pipefail
 
 REPO_URL="${MYMESH_REPO_URL:-https://github.com/jtwolfe/MyMesh.git}"
 BRANCH="${MYMESH_BRANCH:-main}"
 INSTALL_DIR="${MYMESH_INSTALL_DIR:-$HOME/.local/bin}"
-BUILD_DIR="${MYMESH_BUILD_DIR:-$(mktemp -d -t mymesh-build-XXXXXX)}"
-CLEANUP=1
-
 usage() {
   cat <<USAGE
 MyMesh install script (Linux)
@@ -21,7 +18,7 @@ Environment:
   MYMESH_REPO_URL     Git clone URL (default: ${REPO_URL})
   MYMESH_BRANCH       Branch to build (default: ${BRANCH})
   MYMESH_INSTALL_DIR  Install prefix bin dir (default: ${INSTALL_DIR})
-  MYMESH_BUILD_DIR    Working directory for the build
+  MYMESH_BUILD_DIR    Parent for a unique temporary checkout (parent always kept)
   MYMESH_NO_CLEANUP=1 Keep build directory
 USAGE
 }
@@ -31,13 +28,21 @@ if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
   exit 0
 fi
 
+CLEANUP=1
+if [[ -n "${MYMESH_BUILD_DIR:-}" ]]; then
+  mkdir -p -- "$MYMESH_BUILD_DIR"
+  BUILD_DIR=$(mktemp -d -- "$MYMESH_BUILD_DIR/mymesh-build-XXXXXX")
+else
+  BUILD_DIR=$(mktemp -d -t mymesh-build-XXXXXX)
+fi
 if [[ "${MYMESH_NO_CLEANUP:-0}" == "1" ]]; then
   CLEANUP=0
+  echo "Keeping checkout in $BUILD_DIR"
 fi
 
 cleanup() {
   if [[ "$CLEANUP" -eq 1 && -d "$BUILD_DIR" ]]; then
-    rm -rf "$BUILD_DIR"
+    rm -rf -- "$BUILD_DIR"
   fi
 }
 trap cleanup EXIT
@@ -67,7 +72,7 @@ git clone --depth 1 --branch "$BRANCH" "$REPO_URL" "$BUILD_DIR/src"
 echo "==> Building (release)..."
 (
   cd "$BUILD_DIR/src"
-  cargo build --release -p mymesh-cli
+  cargo build --locked --target-dir target --release -p mymesh-cli
 )
 
 BIN="$BUILD_DIR/src/target/release/mymesh"

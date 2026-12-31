@@ -1550,8 +1550,7 @@ async fn submit_prompt(app: &mut App) {
             let win = CreateWindowFile::mint(300, Some(buf));
             match win.save(app.paths.create_window_file()) {
                 Ok(()) => {
-                    app.status =
-                        "create window open 300s — remote POST /meshes may init this box".into();
+                    app.status = "create window open 300s — HTTP admin removed".into();
                 }
                 Err(e) => app.status = format!("allow-create: {e}"),
             }

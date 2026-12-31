@@ -1,20 +1,10 @@
 # MyMesh
 
-**Peer-to-peer remote access without port forwards.**
+**Retired standalone experiment for small, personally managed networks.** This source snapshot builds on [v0.1.0-alpha.5](https://github.com/jtwolfe/MyMesh/tree/v0.1.0-alpha.5). It includes subsequent cleanup and keeps the alpha.5 version string. Record the Git revision for reproducibility. No further releases or security maintenance are planned. Use only in a controlled lab.
 
-Link your own machines with a one-time approval, then open a remote shell, copy files, SSH, or reach local web services over an encrypted P2P path ([iroh](https://iroh.computer): QUIC, NAT hole punching, relay fallback).
+MyMesh links explicitly approved devices over iroh (QUIC with relay fallback). The normal link flow uses a device ID or 24 words and host approval. [Direct phone enrollment](docs/USAGE.md#direct-phone-enrollment) records a separate person binding. The Carrier HTTP pairing and administration endpoints were removed.
 
-Inspired by **Signal linked devices** (explicit trust) and **Syncthing** (dial by device id, not IP).
-
-| | |
-|--|--|
-| **Status** | **v0.1.0-alpha.3** — early adopters; CLI may still change |
-| **License** | Apache-2.0 OR MIT |
-| **Repo** | https://github.com/jtwolfe/MyMesh |
-
----
-
-## What works (alpha.3)
+## Capabilities
 
 | Capability | How |
 |------------|-----|
@@ -31,16 +21,16 @@ Inspired by **Signal linked devices** (explicit trust) and **Syncthing** (dial b
 | **Firewall helpers** | Explicit `mymesh firewall …` for ufw/firewalld (never auto-open) |
 | **TUI** | Default when you run `mymesh` with no args |
 
-## What does *not* work yet (honest)
+## Limits
 
 | Area | Status |
 |------|--------|
 | System-wide `ping laptop.mym` | Needs you to wire OS DNS to MyMesh; ICMP not tunneled |
-| Full L3 VPN / TUN | Not a goal for alpha.3 |
+| Full L3 VPN / TUN | Outside scope |
 | Desktop / remote GUI control | Stub only |
 | Native GUI / web admin | Not built (TUI is the UI) |
-| Packages (deb/rpm/AUR) + one-line curl installer | Planned |
-| CI (Linux) | Workflow present, **disabled** |
+| Packages (deb/rpm/AUR) | Source installer only |
+| CI (Linux) | Build and test workflow in .github/workflows |
 | Stable API / CLI freeze | **No** — alpha |
 
 MyMesh is **not** Tailscale/WireGuard and **not** a drop-in public OpenSSH replacement. It is a **personal mesh** for machines you explicitly link.
@@ -62,8 +52,7 @@ MyMesh is **not** Tailscale/WireGuard and **not** a drop-in public OpenSSH repla
 ```bash
 git clone https://github.com/jtwolfe/MyMesh.git
 cd MyMesh
-git checkout v0.1.0-alpha.3   # or main
-cargo build --release -p mymesh-cli
+cargo build --locked --release -p mymesh-cli
 
 ./target/release/mymesh init --label laptop
 ./target/release/mymesh install          # ~/.local/bin + user unit + completions
@@ -71,6 +60,8 @@ systemctl --user enable --now mymesh.service
 systemctl --user status mymesh
 mymesh --version
 ```
+
+For a binary-only install from the repository default branch, review and run `./install.sh`. It clones the selected branch independently of the current checkout. See `./install.sh --help` for overrides.
 
 Prefer **user install** (no root). Root install prints a strong warning and needs override — see [docs/INSTALL-POLICY.md](docs/INSTALL-POLICY.md).
 
@@ -121,7 +112,7 @@ mymesh cp ./file desktop:~/file
 mymesh                          # TUI
 ```
 
-### 4. SSH (alpha.3)
+### 4. SSH
 
 ```bash
 # remote must run sshd; mesh path must work (ping first)
@@ -146,6 +137,8 @@ Linking model: **[docs/JOIN.md](docs/JOIN.md)**
 
 ## Documentation map
 
+Use the usage, join and security guides for this snapshot. Wave plans, Carrier contracts, demos and roadmaps preserve historical context. Their HTTP procedures are obsolete.
+
 | Doc | Contents |
 |-----|----------|
 | **[docs/REWORK-UNIFY.md](docs/REWORK-UNIFY.md)** | Design: strip carrier, unify pairing |
@@ -163,7 +156,7 @@ Linking model: **[docs/JOIN.md](docs/JOIN.md)**
 | [docs/THREATS.md](docs/THREATS.md) | Threat catalog + S9 control checklist C1–C7 |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Crate layout, endpoint ownership |
 | [docs/INSTALL-POLICY.md](docs/INSTALL-POLICY.md) | User vs root install |
-| [docs/ROADMAP.md](docs/ROADMAP.md) | What’s next |
+| [docs/ROADMAP.md](docs/ROADMAP.md) | Historical plan |
 | [docs/v0.1-promotion-goals.md](docs/v0.1-promotion-goals.md) | Maintainability gates before non-alpha v0.1 |
 | [CHANGELOG.md](CHANGELOG.md) | Release notes |
 | [docs/PROTOCOL.md](docs/PROTOCOL.md) | Frame notes |
@@ -197,24 +190,9 @@ crates/
 - A compromised linked peer with Terminal+Files is powerful — unlink / kick promptly
 - Firewall helper is **explicit only**; never opens ports by itself
 
-Threat model and S9 controls **C1–C7** (session fixation, wrong joiner, backup theft, guest residual, topology MITM, facet bleed, decide rate limits): **[docs/THREATS.md](docs/THREATS.md)** · operator notes: **[docs/SECURITY.md](docs/SECURITY.md)**
+Historical threat model and S9 controls **C1–C7** (session fixation, wrong joiner, backup theft, guest residual, topology MITM, facet bleed, decide rate limits): **[docs/THREATS.md](docs/THREATS.md)** · operator notes: **[docs/SECURITY.md](docs/SECURITY.md)**
 
 ---
-
-## Roadmap snapshot
-
-| Release | Focus |
-|---------|--------|
-| **v0.1.0-alpha.1** | Link + shell + cp |
-| **v0.1.0-alpha.2** | Install, TUI, mesh gossip, kick |
-| **v0.1.0-alpha.3** | Magic names, SSH, SOCKS, labels (**this**) |
-| Later | System DNS helper, packages, GUI, desktop, CI |
-
----
-
-## Contributing / feedback
-
-Alpha: expect breakage. Issues and PRs welcome.
 
 ## License
 

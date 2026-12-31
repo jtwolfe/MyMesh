@@ -1,6 +1,6 @@
 # Linking devices
 
-**Release:** v0.1.0-alpha.3 (behavior) · **S0 contracts:** pair v2 / grants / guest / master key (docs freeze)
+This guide covers device trust. For separate person bindings see [direct phone enrollment](USAGE.md#direct-phone-enrollment).
 
 ## Default model (recommended)
 

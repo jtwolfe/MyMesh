@@ -1,8 +1,12 @@
-# MyMesh usage guide (v0.1.0-alpha.3)
+# MyMesh usage guide
 
-This is the practical reference for day-to-day use. For design limits of the magic plane see [ALPHA-3.md](ALPHA-3.md). For linking security see [JOIN.md](JOIN.md) and [SECURITY.md](SECURITY.md). Next-phase contracts: [MASTER-KEY.md](MASTER-KEY.md), [GRANTS.md](GRANTS.md), [GUEST.md](GUEST.md). Dual-authority recovery (lost phone/MMK, guest, rotate, sealed backup): [RECOVERY.md](RECOVERY.md). Design direction: [REWORK-UNIFY.md](REWORK-UNIFY.md).
+This retired experiment is based on alpha.5. See [JOIN.md](JOIN.md) for device linking and [SECURITY.md](SECURITY.md) for trust limits.
 
----
+## Direct phone enrollment
+
+For a person binding, use a compatible phone peer. Stop the foreground agent or run `systemctl --user stop mymesh.service` first. Run `mymesh enroll start --timeout 60`, scan the node QR with the phone, and type the six digits shown on the phone into the node. The window is 1–120 seconds (default 120), including code entry. Check `mymesh enroll status` and `mymesh enroll list`. Restart the agent afterward with `systemctl --user start mymesh.service` if previously enabled.
+
+Direct enrollment uses iroh and a human challenge. It skips the signed person proof checked by offline `enroll add`. A binding does not grant device membership or transfer the mesh master key. Device join and the optional SPAKE mailbox flow are separate. No Carrier HTTP listener or firewall opening is needed.
 
 ## Concepts
 
@@ -280,21 +284,11 @@ MyMesh **never** opens firewall ports by default. Mesh traffic typically works w
 ```bash
 mymesh firewall explain             # ports & rationale
 mymesh firewall status
-mymesh firewall ufw allow|deny|status
-mymesh firewall firewalld allow|deny|status
+mymesh firewall ufw
+mymesh firewall firewalld
 ```
 
-If not root, errors include the exact:
-
-```bash
-sudo /path/to/mymesh firewall ufw allow
-```
-
-TUI may try `pkexec` for elevation when available.
-
-**Note:** iroh mesh traffic usually does **not** need UFW opens (outbound + relays). Localhost sshd is not blocked by UFW.
-
----
+These commands inspect firewall status.
 
 ## Mesh membership & kicks
 
@@ -327,7 +321,7 @@ mymesh tui
 | **Term** | Peer select, interactive PTY (Ctrl+D detaches cleanly) |
 | **Status** | Agent/unit, magic, firewall explain, ssh-config preview |
 
-CLI-only (by design for alpha.3): SPAKE mailbox paths, full `reset`, some firewall edge cases without elevation.
+CLI-only: SPAKE mailbox paths, full `reset`, some firewall edge cases without elevation.
 
 ---
 

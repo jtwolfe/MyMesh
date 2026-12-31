@@ -1,3 +1,5 @@
+> Historical design and procedures. The standalone experiment is retired. Carrier HTTP routes were removed. See [current usage](USAGE.md).
+
 # MyMesh + Carrier Next Phase (S0–S9) — Design Document
 
 > **Landed prior art (S0–S9 / Waves A–E).** Wave F (enrollment, domains, gateway) lives in [CARRIER-ADMIN-NEXT.md](CARRIER-ADMIN-NEXT.md).

@@ -48,7 +48,7 @@ use tracing_subscriber::EnvFilter;
     propagate_version = true,
     arg_required_else_help = false,
     after_help = "Tips:
-  mymesh install · mymesh serve · mymesh hosts · mymesh firewall help
+  mymesh install · mymesh serve · mymesh hosts · mymesh firewall explain
   mymesh completions bash|zsh|fish   # regenerate shell autocomplete"
 )]
 pub struct Cli {
@@ -190,7 +190,7 @@ enum Commands {
         #[arg(long, default_value_t = 30)]
         fps: u8,
     },
-    /// Run the mesh agent (sessions, magic plane, pair/v2 + mesh/v1 HTTP)
+    /// Run the mesh agent (sessions, dial proxy and magic plane)
     Serve {
         /// Keep in foreground (default for CLI)
         #[arg(long)]
@@ -410,12 +410,12 @@ enum GrantCmd {
 
 #[derive(Subcommand, Debug)]
 enum EnrollCmd {
-    /// List verified person drive bindings
+    /// List person drive bindings (signed or direct QR)
     List,
-    /// Start QR+challenge enrollment (carrier scans QR, you enter challenge)
+    /// Stop serve first, then scan the QR and enter the code shown by your phone
     Start {
-        /// Timeout in seconds (default 120)
-        #[arg(long, default_value_t = 120)]
+        /// Enrollment window in seconds (1–120, including code entry)
+        #[arg(long, default_value_t = 120, value_parser = clap::value_parser!(u64).range(1..=120))]
         timeout: u64,
     },
     /// Show current enrollment session status
@@ -517,7 +517,7 @@ enum MeshCmd {
         #[arg(long)]
         name: Option<String>,
     },
-    /// Open a first-create window so Carrier POST /meshes may init this box
+    /// Write a legacy first-create window (HTTP admin removed)
     #[command(name = "allow-create")]
     AllowCreate {
         /// Window lifetime in seconds (default 300, max 86400)
@@ -1720,14 +1720,31 @@ fn cmd_enroll_add(
     Ok(())
 }
 
-async fn cmd_enroll_start(paths: &Paths, _timeout: u64) -> Result<()> {
+// Keep the lock open until the endpoint shuts down. The OS releases it on exit.
+fn lock_endpoint(paths: &Paths) -> Result<std::fs::File> {
+    let file = std::fs::File::open(paths.identity_file())?;
+    file.try_lock().context("cannot lock identity for exclusive use. Stop mymesh serve (systemctl --user stop mymesh.service) or the active enrollment first")?;
+    Ok(file)
+}
+
+async fn cmd_enroll_start(paths: &Paths, timeout: u64) -> Result<()> {
     let identity = Identity::load(paths.identity_file())
         .with_context(|| "no identity — run mymesh init first")?;
     let cfg = Config::load(paths.config_file())?;
     let device_id = identity.device_id();
 
-    // Create a new enrollment session (no challenge generated - phone will provide it)
-    let session = EnrollSession::new(device_id);
+    let _endpoint_lock = lock_endpoint(paths)?;
+    // Older agents do not take the identity lock.
+    if tokio::net::UnixStream::connect(&cfg.daemon.control_socket)
+        .await
+        .is_ok()
+    {
+        bail!("stop mymesh serve before enrollment (systemctl --user stop mymesh.service)");
+    }
+    let transport = IrohTransport::bind(&identity).await?;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(timeout);
+    let mut session = EnrollSession::new(device_id);
+    session.expires_at = session.created_at + chrono::Duration::seconds(timeout as i64);
     let qr_payload = session.qr_payload();
 
     // Save the session
@@ -1760,21 +1777,8 @@ async fn cmd_enroll_start(paths: &Paths, _timeout: u64) -> Result<()> {
     println!();
     println!("{}", style("Waiting for phone connection…").dim());
 
-    // Start iroh transport and wait for enrollment connection
-    let transport = IrohTransport::bind(&identity)
-        .await
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
-
-    // Wait for enrollment connection with timeout
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
     loop {
-        // Check if session is still valid
         let session_file = EnrollSessionFile::load(paths.enroll_session_file())?;
-        if !session_file.session.is_valid() {
-            EnrollSessionFile::clear(paths.enroll_session_file())?;
-            transport.shutdown().await;
-            bail!("enrollment session expired");
-        }
         if session_file.session.completed_at.is_some() {
             println!(
                 "{} enrolled {}",
@@ -1789,16 +1793,19 @@ async fn cmd_enroll_start(paths: &Paths, _timeout: u64) -> Result<()> {
             return Ok(());
         }
 
-        if std::time::Instant::now() > deadline {
+        if tokio::time::Instant::now() >= deadline || session_file.session.is_expired() {
             EnrollSessionFile::clear(paths.enroll_session_file())?;
             transport.shutdown().await;
-            bail!("enrollment timed out waiting for carrier connection");
+            bail!("enrollment timed out");
         }
 
         // Accept with timeout
         let accept_fut = transport.accept_with_alpn();
-        let accept_result =
-            tokio::time::timeout(std::time::Duration::from_secs(5), accept_fut).await;
+        let accept_result = tokio::time::timeout_at(
+            deadline.min(tokio::time::Instant::now() + std::time::Duration::from_secs(5)),
+            accept_fut,
+        )
+        .await;
 
         match accept_result {
             Ok(Ok((conn, alpn))) => {
@@ -1820,26 +1827,41 @@ async fn cmd_enroll_start(paths: &Paths, _timeout: u64) -> Result<()> {
                                     std::io::stdout().flush().map_err(|e| {
                                         mymesh_core::Error::Other(format!("stdout flush: {e}"))
                                     })?;
-                                    let mut input = String::new();
-                                    std::io::stdin().read_line(&mut input).map_err(|e| {
-                                        mymesh_core::Error::Other(format!("stdin read: {e}"))
-                                    })?;
+                                    // Blocking stdin on the runtime would prevent timeout and
+                                    // spawn_blocking would keep the CLI alive after expiry.
+                                    let (tx, rx) = tokio::sync::oneshot::channel();
+                                    std::thread::spawn(move || {
+                                        let mut input = String::new();
+                                        let _ = tx.send(
+                                            std::io::stdin().read_line(&mut input).map(|_| input),
+                                        );
+                                    });
+                                    let input = rx
+                                        .await
+                                        .map_err(|_| {
+                                            mymesh_core::Error::Other("stdin closed".into())
+                                        })?
+                                        .map_err(|e| {
+                                            mymesh_core::Error::Other(format!("stdin read: {e}"))
+                                        })?;
                                     Ok(input.trim().to_string())
                                 })
                             },
                         );
 
-                        let outcome = handle_enroll_connection(
+                        let exchange = handle_enroll_connection(
                             conn,
                             &identity,
                             &cfg.device_label,
                             paths,
                             prompt_fn,
-                        )
-                        .await
-                        .map_err(|e| anyhow::anyhow!("{e}"))?;
+                        );
+                        // Recheck persisted completion if the reply raced expiry.
+                        let Ok(outcome) = tokio::time::timeout_at(deadline, exchange).await else {
+                            continue;
+                        };
 
-                        match outcome {
+                        match outcome? {
                             EnrollOutcome::Accepted => {
                                 // Reload session to get the enrolled person id
                                 let session_file =
@@ -2230,6 +2252,7 @@ pub(crate) fn resolve_device_pub(store: &DeviceStore, q: &str) -> Result<mymesh_
 
 async fn cmd_serve(paths: &Paths) -> Result<()> {
     let identity = Identity::load_or_create(paths.identity_file())?;
+    let _endpoint_lock = lock_endpoint(paths)?;
     let cfg = Config::load(paths.config_file())?;
     println!(
         "{} serving as {} ({})",
@@ -2814,7 +2837,7 @@ fn cmd_mesh_allow_create(paths: &Paths, secs: u64, password_file: Option<PathBuf
     println!("  until  {}", win.until.to_rfc3339());
     println!("  secs   {}", win.secs);
     println!(
-        "  file   {} (mode 0600; Carrier POST /meshes may init this box)",
+        "  file   {} (mode 0600; legacy window only, HTTP admin removed)",
         paths.create_window_file().display()
     );
     println!("  note   phone never receives MMK — password stays on this node");
@@ -2871,7 +2894,7 @@ fn cmd_mesh_prove(paths: &Paths, challenge_hex: Option<String>) -> Result<()> {
         proof.public_key_hex.as_deref().unwrap_or("")
     );
     println!("  signature   {}", proof.proof_hex);
-    println!("  verify      ok (agent-local; mesh/v1 challenge auth is B3)");
+    println!("  verify      ok (agent-local)");
     Ok(())
 }
 

@@ -1,3 +1,5 @@
+> Historical design and procedures. The standalone experiment is retired. Carrier HTTP routes were removed. See [current usage](USAGE.md).
+
 > MyMesh repo copy (`docs/CARRIER-ADMIN-NEXT.md`). Twin: Carrier `docs/design/CARRIER-ADMIN-NEXT.md`.
 
 # Carrier as Mesh Administrator — Wave F (Domains, Enrollment, Identity-Addressed Gateway)
